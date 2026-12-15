@@ -284,7 +284,7 @@ enum AudifyError: LocalizedError {
         case .noAudio: "Import or generate audio first."
         case .noSelection: "Drag across the waveform to select a range first."
         case .generationFailed: "The system voice could not create this take. Try another installed voice."
-        case .unsupportedExport(let format): "This Mac has no \(format) encoder available. Choose WAV, AIFF, or M4A."
+        case .unsupportedExport(let format): "\(format) export uses the encoder that comes with the voice engine. Install Chatterbox in Models, or choose WAV, AIFF, or M4A."
         case .recordingFailed: "Audify could not start recording. Check that a microphone is connected and allowed in System Settings › Privacy & Security › Microphone."
         case .missingReference(let name): "The reference recording for \(name) is missing. Open Voices and record or import it again."
         }

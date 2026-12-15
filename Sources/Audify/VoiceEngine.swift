@@ -816,6 +816,11 @@ final class VoiceEngine: ObservableObject {
         }
     }
 
+    func encodeMP3(source: URL, destination: URL, bitRate: Int) async throws -> EngineResult {
+        guard state.isReady else { throw EngineError.notInstalled }
+        return try await client.request("encode_mp3", ["source": source.path, "out": destination.path, "bitrate": bitRate])
+    }
+
     func cancelGeneration() { client.cancelActive() }
 
     func unloadNow() { client.stop() }

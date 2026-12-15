@@ -23,6 +23,12 @@ final class AppStore: ObservableObject {
     @Published private(set) var isRendering = false
     @Published private(set) var redoStack: [EditOperation] = []
     @Published private(set) var clipboardClip: URL?
+    @Published var rackBypassed = false
+    @Published private(set) var rackReport = RackReport()
+    @Published private(set) var userPresets: [RackPreset] = []
+    @Published var exportRequest: ExportRequest?
+    @Published private(set) var isConverting = false
+    private var effectsTask: Task<Void, Never>?
     private(set) var renderedURL: URL?
     private var renderedData: AudioData?
     private var sourceCache: (url: URL, data: AudioData)?
@@ -74,6 +80,7 @@ final class AppStore: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &subscriptions)
         loadLibrary()
+        loadPresets()
         if voices.isEmpty { seedSystemVoices() }
         project.selectedVoiceID = voices.first?.id
         project.selectedModelID = models.first?.id
@@ -345,16 +352,25 @@ final class AppStore: ObservableObject {
         let id = asset.id
         let source = asset.sourceURL
         let operations = asset.editOperations
+        let effects = asset.effects
+        let useRack = !rackBypassed && !RackProcessor.isNeutral(effects)
         let cached = sourceCache?.url == source ? sourceCache?.data : nil
         let destination = rendersURL.appendingPathComponent("\(id.uuidString)-\(UUID().uuidString.prefix(8)).wav")
         isRendering = true
         renderTask = Task { [weak self] in
             do {
-                let output = try await Task.detached(priority: .userInitiated) { () throws -> (AudioData, RenderedAudio, [Float]) in
+                let output = try await Task.detached(priority: .userInitiated) { () throws -> (AudioData, RenderedAudio, [Float], RackReport) in
                     let data = try cached ?? AudioData.load(source)
-                    let rendered = EditRenderer.render(data, operations: operations)
+                    var rendered = EditRenderer.render(data, operations: operations)
+                    var report = RackReport()
+                    if useRack {
+                        let processed = try RackProcessor.process(rendered.audio, settings: effects)
+                        rendered.audio = processed.0
+                        report = processed.1
+                        rendered.markers = rendered.markers.map { $0 / max(0.5, effects.speed) }
+                    }
                     try rendered.audio.write(to: destination)
-                    return (data, rendered, rendered.audio.peaks(bins: 16_000))
+                    return (data, rendered, rendered.audio.peaks(bins: 16_000), report)
                 }.value
                 guard let self else { return }
                 guard !Task.isCancelled, self.activeAudio?.id == id else {
@@ -368,6 +384,7 @@ final class AppStore: ObservableObject {
                 self.renderedData = output.1.audio
                 self.waveform = output.2
                 self.markers = output.1.markers
+                self.rackReport = output.3
                 self.timelineDuration = output.1.audio.duration
                 if resetSelection {
                     self.selection = SelectionRange(start: 0, end: min(self.timelineDuration, max(0.5, self.timelineDuration * 0.3)))
@@ -410,10 +427,19 @@ final class AppStore: ObservableObject {
         selection = SelectionRange(start: 0, end: timelineDuration)
     }
 
+    /// Edits are stored on the timeline before the rack; a speed change in the rack stretches what you see.
+    private var rackTimeScale: Double {
+        guard let effects = activeAudio?.effects, !rackBypassed, !RackProcessor.isNeutral(effects) else { return 1 }
+        return max(0.5, effects.speed)
+    }
+
     private func appendEdit(_ operation: EditOperation) {
         guard let id = project.activeAudioID, let index = project.audioAssets.firstIndex(where: { $0.id == id }) else {
             show(AudifyError.noAudio); return
         }
+        var operation = operation
+        operation.start *= rackTimeScale
+        operation.end *= rackTimeScale
         project.audioAssets[index].editOperations.append(operation)
         redoStack = []
         scheduleAutosave()
@@ -507,27 +533,117 @@ final class AppStore: ObservableObject {
               let index = project.audioAssets.firstIndex(where: { $0.id == id }) else { return }
         project.audioAssets[index].effects = effects
         scheduleAutosave()
+        effectsTask?.cancel()
+        effectsTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.rerender()
+        }
     }
 
-    func exportSelection() { export(selection: selection.isValid ? selection : nil) }
-    func exportMaster() { export(selection: nil) }
+    func setRackBypassed(_ bypassed: Bool) {
+        guard rackBypassed != bypassed else { return }
+        let wasPlaying = playback.isPlaying
+        rackBypassed = bypassed
+        rerender()
+        if wasPlaying { toast(bypassed ? "Hearing without the rack" : "Hearing with the rack") }
+    }
 
-    private func export(selection: SelectionRange?) {
+    // MARK: Rack presets
+
+    private var presetsURL: URL { applicationSupport.appendingPathComponent("RackPresets.json") }
+
+    private func loadPresets() {
+        guard let data = try? Data(contentsOf: presetsURL),
+              let decoded = try? JSONDecoder.audify.decode([RackPreset].self, from: data) else { return }
+        userPresets = decoded
+    }
+
+    func saveCurrentAsPreset(named name: String) {
+        guard let effects = activeAudio?.effects else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        userPresets.removeAll { $0.name == trimmed }
+        userPresets.append(RackPreset(name: trimmed, settings: effects))
+        do { try JSONEncoder.audify.encode(userPresets).write(to: presetsURL, options: .atomic) } catch { show(error) }
+        toast("Preset saved")
+    }
+
+    func deletePreset(_ preset: RackPreset) {
+        userPresets.removeAll { $0.id == preset.id }
+        try? JSONEncoder.audify.encode(userPresets).write(to: presetsURL, options: .atomic)
+    }
+
+    // MARK: Voice conversion
+
+    /// Re-voices the current timeline with a cloned voice. The result is a new audio item; the original stays.
+    func convertActiveAudio(to voice: VoiceProfile) {
+        guard let asset = activeAudio, let source = renderedURL ?? activeAudio?.sourceURL else { show(AudifyError.noAudio); return }
+        guard let reference = voice.referenceURL, FileManager.default.fileExists(atPath: reference.path) else {
+            show(AudifyError.missingReference(voice.name)); return
+        }
+        let destination = takesURL.appendingPathComponent("\(UUID().uuidString).wav")
+        isConverting = true
+        generationMessage = "Converting to \(voice.name)…"
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.engine.convert(source: source, reference: reference, destination: destination) { _ in }
+                let converted = AudioAsset(name: "\(asset.name) as \(voice.name)", sourceURL: destination,
+                                           duration: result.duration ?? AudioInspector.duration(of: destination),
+                                           tags: ["Converted", voice.name])
+                self.project.audioAssets.append(converted)
+                self.project.activeAudioID = converted.id
+                self.reloadActiveAudio()
+                self.scheduleAutosave()
+                self.toast("Converted to \(voice.name)")
+            } catch {
+                self.show(error)
+            }
+            self.isConverting = false
+        }
+    }
+
+    func exportSelection() {
+        guard selection.isValid else { show(AudifyError.noSelection); return }
+        section = .editor
+        exportRequest = ExportRequest(selection: selection)
+    }
+
+    func exportMaster() {
+        guard activeAudio != nil else { show(AudifyError.noAudio); return }
+        section = .editor
+        exportRequest = ExportRequest(selection: nil)
+    }
+
+    /// Called by the export sheet once the person has chosen the format and options.
+    func performExport(_ request: ExportRequest, options: ExportOptions) {
         guard let audio = activeAudio, let data = renderedData else { show(AudifyError.noAudio); return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.wav, .aiff]
-        panel.nameFieldStringValue = "\(audio.name)-\(selection == nil ? "master" : "selection").wav"
+        panel.allowedContentTypes = [options.format.contentType]
+        panel.nameFieldStringValue = options.fileName(project: project.name, item: audio.name, isSelection: request.selection != nil)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let output = selection.map { data.slice(seconds: $0) } ?? data
-            guard output.frameCount > 0 else { throw AudifyError.noSelection }
-            let kind: AudioData.FileKind = ["aif", "aiff"].contains(url.pathExtension.lowercased()) ? .aiff : .wav
-            try output.write(to: url, kind: kind)
-            project.exportHistory.append(url)
-            scheduleAutosave()
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            toast("Export complete")
-        } catch { show(error) }
+        let clip = request.selection.map { data.slice(seconds: $0) } ?? data
+        guard clip.frameCount > 0 else { show(AudifyError.noSelection); return }
+        let voice = project.takes.first { $0.audioURL == audio.sourceURL }.flatMap { take in voices.first { $0.id == take.voiceID } }
+        let engine = self.engine
+        toast("Exporting…")
+        Task { [weak self] in
+            do {
+                let prepared = try await Task.detached(priority: .userInitiated) { try AudioExport.prepare(clip, options: options) }.value
+                try await AudioExport.write(prepared, to: url, options: options, engine: engine)
+                if options.includeCredits {
+                    try AudioExport.credits(for: url, item: audio.name, voice: voice, options: options).write(to: url.appendingPathExtension("txt"), atomically: true, encoding: .utf8)
+                }
+                guard let self else { return }
+                self.project.exportHistory.append(url)
+                self.scheduleAutosave()
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                self.toast("Export complete")
+            } catch {
+                self?.show(error)
+            }
+        }
     }
 
     func addSystemVoice(name: String, identifier: String, consent: ConsentStatus, source: String) {

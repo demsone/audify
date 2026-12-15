@@ -51,6 +51,7 @@ struct EditorWorkspace: View {
             }
         }
         .background(AudifyTheme.canvas)
+        .sheet(item: $store.exportRequest) { request in ExportSheet(store: store, request: request) }
     }
 
     // MARK: Zoom
@@ -419,43 +420,115 @@ struct WaveformOverview: View {
 struct ManipulationRack: View {
     @ObservedObject var store: AppStore
     let audio: AudioAsset
+    @State private var naming = false
+    @State private var presetName = ""
+    @State private var convertVoiceID: UUID?
 
     private var effects: Binding<EffectSettings> {
         Binding(get: { store.activeAudio?.effects ?? EffectSettings() }, set: { store.updateEffects($0) })
     }
+    private var clonedVoices: [VoiceProfile] { store.voices.filter { $0.isCloned && !$0.archived } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                SectionHeading(title: "Manipulation rack", detail: "Controls reflect the selected model honestly.")
-                Spacer()
-                StatusPill(text: store.selectedModel.name, color: AudifyTheme.violet)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    SectionHeading(title: "Manipulation rack", detail: "Applied after your edits. Reversible: reset or bypass any time.")
+                    Spacer()
+                    StatusPill(text: "Apple audio processing", color: AudifyTheme.violet)
+                }
+                HStack(spacing: 6) {
+                    Menu("Presets") {
+                        ForEach(RackPreset.builtIns) { preset in Button(preset.name) { effects.wrappedValue = preset.settings } }
+                        if !store.userPresets.isEmpty {
+                            Divider()
+                            ForEach(store.userPresets) { preset in Button(preset.name) { effects.wrappedValue = preset.settings } }
+                            Menu("Delete preset") { ForEach(store.userPresets) { preset in Button(preset.name, role: .destructive) { store.deletePreset(preset) } } }
+                        }
+                        Divider()
+                        Button("Save current as preset…") { presetName = ""; naming = true }
+                    }
+                    .fixedSize()
+                    Button("Reset") { effects.wrappedValue = EffectSettings() }
+                        .disabled(RackProcessor.isNeutral(effects.wrappedValue))
+                    Spacer()
+                    Toggle("Hear before", isOn: Binding(get: { store.rackBypassed }, set: { store.setRackBypassed($0) }))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help("Bypass the rack to compare before and after")
+                }
+
+                RackGroup(title: "Voice") {
+                    RackSlider(label: "Pitch", value: effects.pitch, range: -12...12, unit: "st", enabled: true)
+                    RackSlider(label: "Speed", value: effects.speed, range: 0.7...1.3, unit: "×", enabled: true)
+                    RackSlider(label: "Formant", value: effects.formant, range: -1...1, unit: "", enabled: false,
+                               unavailable: "No installed process can move formants yet")
+                }
+                RackGroup(title: "Clean up") {
+                    RackSlider(label: "Noise gate", value: effects.noiseRemoval, range: 0...1, unit: "", enabled: true)
+                    RackSlider(label: "De-ess", value: effects.deEss, range: 0...1, unit: "", enabled: true)
+                    RackSlider(label: "Presence", value: effects.enhancement, range: 0...1, unit: "", enabled: true)
+                    Toggle("Match loudness to −16 LUFS", isOn: effects.loudnessMatch).font(.caption)
+                }
+                if !store.rackReport.steps.isEmpty && !store.rackBypassed {
+                    Text("Applied: " + store.rackReport.steps.joined(separator: " · "))
+                        .font(.caption2).foregroundStyle(AudifyTheme.secondary)
+                }
+
+                RackGroup(title: "Convert voice") {
+                    if !store.engine.state.isReady {
+                        Text("Re-voice this audio with one of your cloned voices. Install Chatterbox in Models to turn this on.")
+                            .font(.caption).foregroundStyle(AudifyTheme.secondary)
+                    } else if clonedVoices.isEmpty {
+                        Text("Clone a voice in Voices first, then convert any recording into it.")
+                            .font(.caption).foregroundStyle(AudifyTheme.secondary)
+                    } else {
+                        HStack {
+                            Picker("Into", selection: $convertVoiceID) {
+                                Text("Choose a voice").tag(Optional<UUID>.none)
+                                ForEach(clonedVoices) { Text($0.name).tag(Optional($0.id)) }
+                            }
+                            Button(store.isConverting ? "Converting…" : "Convert") {
+                                if let voice = clonedVoices.first(where: { $0.id == convertVoiceID }) { store.convertActiveAudio(to: voice) }
+                            }
+                            .disabled(convertVoiceID == nil || store.isConverting)
+                        }
+                        Text("Keeps the words and timing, changes who is speaking. The result is a new item; this one stays as it is.")
+                            .font(.caption2).foregroundStyle(AudifyTheme.secondary)
+                    }
+                    RackUnavailableRow(label: "Accent or language change", reason: "Not supported by any installed model")
+                    RackUnavailableRow(label: "Emotion change on existing audio", reason: "Set emotion when generating in Studio")
+                }
             }
-            HStack {
-                preset("Clean") { effects.wrappedValue = EffectSettings(noiseRemoval: 0.35, deEss: 0.2, enhancement: 0.25, loudnessMatch: true) }
-                preset("Presence") { effects.wrappedValue = EffectSettings(intensity: 0.62, deEss: 0.15, enhancement: 0.55, loudnessMatch: true) }
-                preset("Reset") { effects.wrappedValue = EffectSettings() }
-            }
-            RackSlider(label: "Speed", value: effects.speed, range: 0.7...1.3, enabled: store.selectedModel.capability.cadence)
-            RackSlider(label: "Pitch", value: effects.pitch, range: -12...12, enabled: store.selectedModel.capability.pitch)
-            RackSlider(label: "Formant", value: effects.formant, range: -1...1, enabled: store.selectedModel.capability.formant)
-            RackSlider(label: "Noise removal", value: effects.noiseRemoval, range: 0...1, enabled: store.selectedModel.capability.enhancement)
-            RackSlider(label: "Enhancement", value: effects.enhancement, range: 0...1, enabled: store.selectedModel.capability.enhancement)
-            Divider().overlay(AudifyTheme.line)
-            HStack {
-                Button("Before") { store.playPause() }
-                Button("After") { store.playPause() }.disabled(!store.selectedModel.capability.enhancement)
-                Spacer()
-                Button("Apply as edit") { store.addEdit(.gain, amount: effects.wrappedValue.intensity + 0.5) }
-            }
-            Text("Pitch, formant, conversion, and enhancement are unavailable with Apple System Voice. Install a compatible model in Models to enable them.")
-                .font(.caption2).foregroundStyle(AudifyTheme.secondary)
         }
         .audifyPanel()
+        .alert("Save preset", isPresented: $naming) {
+            TextField("Name", text: $presetName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { store.saveCurrentAsPreset(named: presetName) }
+        }
     }
+}
 
-    private func preset(_ name: String, action: @escaping () -> Void) -> some View {
-        Button(name, action: action).buttonStyle(.bordered)
+private struct RackGroup<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased()).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(AudifyTheme.secondary)
+            content()
+        }
+        .padding(.top, 2)
+    }
+}
+
+private struct RackUnavailableRow: View {
+    let label: String; let reason: String
+    var body: some View {
+        HStack {
+            Text(label).font(.caption).foregroundStyle(AudifyTheme.secondary)
+            Spacer()
+            Text(reason).font(.caption2).foregroundStyle(AudifyTheme.coral.opacity(0.8))
+        }
     }
 }
 
@@ -463,13 +536,81 @@ private struct RackSlider: View {
     let label: String
     @Binding var value: Double
     let range: ClosedRange<Double>
+    let unit: String
     let enabled: Bool
+    var unavailable: String = "Unavailable"
     var body: some View {
         HStack {
-            Text(label).font(.caption).frame(width: 92, alignment: .leading)
+            Text(label).font(.caption).frame(width: 82, alignment: .leading)
             Slider(value: $value, in: range).disabled(!enabled)
-            Text(enabled ? value.formatted(.number.precision(.fractionLength(2))) : "Unavailable")
-                .font(.caption2.monospacedDigit()).foregroundStyle(enabled ? AudifyTheme.secondary : AudifyTheme.coral.opacity(0.8)).frame(width: 70, alignment: .trailing)
+            Text(enabled ? value.formatted(.number.precision(.fractionLength(unit == "st" ? 1 : 2))) + (unit.isEmpty ? "" : " " + unit) : "Off")
+                .font(.caption2.monospacedDigit()).foregroundStyle(enabled ? AudifyTheme.secondary : AudifyTheme.coral.opacity(0.8))
+                .frame(width: 56, alignment: .trailing)
         }
+        .help(enabled ? label : unavailable)
+    }
+}
+
+// MARK: - Export
+
+struct ExportSheet: View {
+    @ObservedObject var store: AppStore
+    let request: ExportRequest
+    @State private var options = ExportOptions.load()
+    @Environment(\.dismiss) private var dismiss
+
+    private var mp3Unavailable: Bool { options.format == .mp3 && !store.engine.state.isReady }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(request.selection == nil ? "Export master" : "Export selection").font(.title2.bold())
+            Form {
+                Picker("Format", selection: $options.format) { ForEach(ExportFormat.allCases) { Text($0.rawValue).tag($0) } }
+                if mp3Unavailable {
+                    Text("MP3 uses the encoder that comes with the voice engine. Install Chatterbox in Models, or pick another format.")
+                        .font(.caption).foregroundStyle(AudifyTheme.coral)
+                }
+                Picker("Sample rate", selection: $options.sampleRate) {
+                    Text("Keep original").tag(Optional<Double>.none)
+                    Text("44.1 kHz").tag(Optional(44_100.0))
+                    Text("48 kHz").tag(Optional(48_000.0))
+                    Text("24 kHz").tag(Optional(24_000.0))
+                }
+                if options.format.isLossless {
+                    Picker("Bit depth", selection: $options.bitDepth) { Text("16-bit").tag(16); Text("24-bit").tag(24) }
+                } else {
+                    Picker("Quality", selection: $options.bitRate) { Text("128 kbps").tag(128); Text("192 kbps").tag(192); Text("256 kbps").tag(256); Text("320 kbps").tag(320) }
+                }
+                Picker("Channels", selection: $options.channels) {
+                    Text("Keep original").tag(Optional<Int>.none); Text("Mono").tag(Optional(1)); Text("Stereo").tag(Optional(2))
+                }
+                Picker("Loudness", selection: $options.loudness) {
+                    Text("Leave as is").tag(Optional<Double>.none)
+                    Text("−14 LUFS (streaming)").tag(Optional(-14.0))
+                    Text("−16 LUFS (podcast)").tag(Optional(-16.0))
+                    Text("−23 LUFS (broadcast)").tag(Optional(-23.0))
+                }
+                TextField("File name", text: $options.template)
+                Text("Use {project}, {item}, {part} and {date}. Example: \(options.fileName(project: store.project.name, item: store.activeAudio?.name ?? "Take", isSelection: request.selection != nil))")
+                    .font(.caption2).foregroundStyle(AudifyTheme.secondary)
+                Toggle("Save a credits file with voice, permission and source", isOn: $options.includeCredits)
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Export…") {
+                    options.save()
+                    dismiss()
+                    let chosen = options
+                    DispatchQueue.main.async { store.performExport(request, options: chosen) }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(mp3Unavailable)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
     }
 }
