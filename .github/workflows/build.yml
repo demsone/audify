@@ -1,0 +1,41 @@
+name: Build Audify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make sure the full Xcode is at /Applications/Xcode.app
+        run: |
+          if [ ! -d /Applications/Xcode.app/Contents/Developer ]; then
+            XCODE_APP="$(xcode-select -p | sed 's#/Contents/Developer$##')"
+            sudo ln -s "$XCODE_APP" /Applications/Xcode.app
+          fi
+          DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swift --version
+
+      - name: Run tests
+        env:
+          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+        run: xcrun swift test
+
+      - name: Build app and DMG
+        run: zsh Scripts/create-dmg.sh
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Audify-dmg
+          path: build/*.dmg
+          retention-days: 14

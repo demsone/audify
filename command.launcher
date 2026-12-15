@@ -1,0 +1,21 @@
+#!/bin/zsh
+set -euo pipefail
+
+PROJECT_ROOT="${0:A:h}"
+APP_PATH="$PROJECT_ROOT/build/Audify.app"
+
+needs_build=false
+if [[ ! -d "$APP_PATH" ]]; then
+  needs_build=true
+elif /usr/bin/find "$PROJECT_ROOT/Sources" "$PROJECT_ROOT/Resources" -type f -newer "$APP_PATH" -print -quit | /usr/bin/grep -q .; then
+  needs_build=true
+fi
+
+if [[ "$needs_build" == true ]]; then
+  if ! "$PROJECT_ROOT/Scripts/build-app.sh"; then
+    /usr/bin/osascript -e 'display dialog "Audify could not be built. Make sure Xcode is installed, then try again." buttons {"OK"} default button "OK" with icon stop'
+    exit 1
+  fi
+fi
+
+/usr/bin/open "$APP_PATH"
