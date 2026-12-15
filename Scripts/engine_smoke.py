@@ -2,7 +2,7 @@
 
 Starts audify_engine.py the way Audify.app does (serve mode over stdin/stdout),
 clones the voice in a reference recording, generates speech, and checks the result.
-Usage: python engine_smoke.py <engine script> <reference wav> <output wav>
+Usage: python engine_smoke.py <engine script> <reference wav> <output wav> [expected device]
 """
 import json
 import subprocess
@@ -12,6 +12,7 @@ import time
 
 def main():
     script, reference, output = sys.argv[1:4]
+    expected_device = sys.argv[4] if len(sys.argv) > 4 else None
     engine = subprocess.Popen([sys.executable, "-u", script, "serve"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
 
@@ -51,6 +52,8 @@ def main():
     print("generated %.1fs of audio in %.1fs on %s (rms %.3f)" % (seconds, elapsed, result["result"]["device"], rms))
     assert seconds > 2, "generated audio is too short"
     assert rms > 0.01, "generated audio is silent"
+    if expected_device:
+        assert result["result"]["device"] == expected_device, result
 
     send({"id": "m", "cmd": "encode_mp3", "source": output, "out": output.replace(".wav", ".mp3"), "bitrate": 192})
     mp3 = wait_for("m")

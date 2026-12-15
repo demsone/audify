@@ -599,10 +599,17 @@ final class VoiceEngine: ObservableObject {
 
     var deviceDescription: String {
         switch record?.device {
-        case "mps": "Apple GPU"
+        case "mps", "mps+cpu":
+            // Before macOS 15.1, PyTorch can't run the model's final audio step on the GPU,
+            // so the engine runs that step on the CPU (see vocoder_can_use_gpu in audify_engine.py).
+            VoiceEngine.vocoderCanUseGPU ? "Apple GPU" : "Apple GPU + CPU"
         case "cpu": "CPU only (slower)"
         default: "Apple silicon"
         }
+    }
+
+    nonisolated static var vocoderCanUseGPU: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 15, minorVersion: 1, patchVersion: 0))
     }
 
     func refresh() {

@@ -123,11 +123,43 @@ class Cancelled(Exception):
     pass
 
 
+def macos_version():
+    """(major, minor) of the running macOS, or None off macOS."""
+    import platform
+
+    release = platform.mac_ver()[0]
+    if not release:
+        return None
+    parts = (release.split(".") + ["0"])[:2]
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def vocoder_can_use_gpu():
+    """PyTorch refuses MPS convolutions with any dimension above 65536 on macOS
+    before 15.1. Chatterbox's vocoder (s3gen) hits that for any clip longer than
+    about 2.7 s, so on those systems it runs on the CPU while the language model
+    (t3, the slow part) stays on the GPU."""
+    forced = os.environ.get("AUDIFY_VOCODER_DEVICE")
+    if forced:
+        return forced != "cpu"
+    version = macos_version()
+    return version is None or version >= (15, 1)
+
+
+def is_mps_error(error):
+    text = str(error)
+    return "MPS" in text or "mps" in text
+
+
 class Engine:
     def __init__(self):
         self.tts = None
         self.vc = None
         self.device = None
+        self.split = False  # True when the vocoder runs on the CPU and t3 on the GPU
         self.reference_key = None
         self.vc_reference_key = None
         self.cancel_event = threading.Event()
@@ -143,13 +175,13 @@ class Engine:
             return "mps"
         return "cpu"
 
-    def load_tts(self, request_id=None):
+    def load_tts(self, request_id=None, device=None):
         if self.tts is not None:
             return self.tts
         import torch
         from chatterbox.tts import ChatterboxTTS
 
-        device = self.pick_device()
+        device = device or self.pick_device()
         send({"id": request_id, "event": "status", "message": "Loading the voice model…"})
         started = time.time()
         try:
@@ -163,15 +195,88 @@ class Engine:
                   "message": "The graphics processor could not run the model, so Audify is using the CPU. Generation will be slower."})
             self.tts = ChatterboxTTS.from_pretrained(device="cpu")
             self.device = "cpu"
-        log("Model loaded on", self.device, "in", round(time.time() - started, 1), "s; torch", torch.__version__)
+        self.split = False
+        self.reference_key = None
+        if self.device == "mps" and not vocoder_can_use_gpu():
+            self.split_vocoder()
+        log("Model loaded on", self.device_label(), "in", round(time.time() - started, 1), "s; torch", torch.__version__)
         return self.tts
 
-    def load_vc(self, request_id=None):
+    def split_vocoder(self):
+        """Keeps t3 on the GPU and moves the vocoder and speaker encoder to the CPU."""
+        if self.split or self.tts is None:
+            return
+        tts = self.tts
+        tts.s3gen.to("cpu")
+        tts.ve.to("cpu")
+        original = tts.s3gen.inference
+
+        def inference(speech_tokens, *args, **kwargs):
+            return original(speech_tokens.to("cpu"), *args, **kwargs)
+
+        tts.s3gen.inference = inference
+        self.split = True
+        self.reference_key = None
+        log("Vocoder on CPU, language model on", self.device, "(macOS", macos_version(), ")")
+
+    def device_label(self):
+        if self.device == "mps" and self.split:
+            return "mps+cpu"
+        return self.device
+
+    def prepare_conditionals(self, reference, exaggeration):
+        tts = self.tts
+        if not self.split:
+            tts.prepare_conditionals(reference, exaggeration=exaggeration)
+            return
+        # The reference is analysed by the vocoder's tokenizer and the speaker
+        # encoder, both on the CPU now; only t3's part goes back to the GPU.
+        tts.device = "cpu"
+        try:
+            tts.prepare_conditionals(reference, exaggeration=exaggeration)
+        finally:
+            tts.device = self.device
+        tts.conds.t3 = tts.conds.t3.to(device=self.device)
+
+    def step_down(self, request_id, error):
+        """After a GPU failure: first move the vocoder to the CPU, then everything."""
+        log("GPU step failed:", repr(error))
+        if self.device == "mps" and not self.split:
+            self.split_vocoder()
+            send({"id": request_id, "event": "warning",
+                  "message": "Part of the voice model now runs on the CPU on this version of macOS. Generation still works."})
+            return
+        self.tts = None
+        try:
+            import gc
+            import torch
+
+            gc.collect()
+            torch.mps.empty_cache()
+        except Exception:
+            pass
+        self.load_tts(request_id, device="cpu")
+        send({"id": request_id, "event": "warning",
+              "message": "The graphics processor could not run the model, so Audify is using the CPU. Generation will be slower."})
+
+    def with_gpu_fallback(self, request_id, action):
+        while True:
+            try:
+                return action()
+            except Cancelled:
+                raise
+            except Exception as error:
+                if self.device == "cpu" or not is_mps_error(error):
+                    raise
+                self.step_down(request_id, error)
+
+    def load_vc(self, request_id=None, device=None):
         if self.vc is not None:
             return self.vc
         from chatterbox.vc import ChatterboxVC
 
-        device = self.device or self.pick_device()
+        # Conversion is all vocoder, so it follows the vocoder's device.
+        device = device or (self.pick_device() if vocoder_can_use_gpu() else "cpu")
         send({"id": request_id, "event": "status", "message": "Loading voice conversion…"})
         try:
             self.vc = ChatterboxVC.from_pretrained(device=device)
@@ -207,7 +312,8 @@ class Engine:
 
     # -- commands ---------------------------------------------------------
     def status(self, request):
-        info = {"protocol": PROTOCOL, "loaded": self.tts is not None, "device": self.device}
+        info = {"protocol": PROTOCOL, "loaded": self.tts is not None, "device": self.device_label(),
+                "vocoderOnGPU": vocoder_can_use_gpu()}
         try:
             import torch
             import chatterbox  # noqa: F401
@@ -227,7 +333,7 @@ class Engine:
 
     def load(self, request):
         self.load_tts(request.get("id"))
-        return {"device": self.device}
+        return {"device": self.device_label()}
 
     def generate(self, request):
         import numpy as np
@@ -242,7 +348,7 @@ class Engine:
         if not chunks:
             raise ValueError("There is no text to speak.")
 
-        tts = self.load_tts(request_id)
+        self.load_tts(request_id)
         exaggeration = float(request.get("exaggeration", 0.5))
         cfg_weight = float(request.get("cfgWeight", 0.5))
         temperature = float(request.get("temperature", 0.8))
@@ -250,21 +356,28 @@ class Engine:
         seed = int(request.get("seed", random.randint(1, 2 ** 31 - 1)))
         self.seed_everything(seed)
 
-        if reference:
+        def ensure_conditionals():
+            if not reference:
+                return
             key = (reference, os.path.getmtime(reference))
             if key != self.reference_key:
                 send({"id": request_id, "event": "status", "message": "Learning the voice from its reference…"})
-                tts.prepare_conditionals(reference, exaggeration=exaggeration)
+                self.prepare_conditionals(reference, exaggeration)
                 self.reference_key = key
 
-        sr = tts.sr
+        def speak(chunk):
+            ensure_conditionals()
+            return self.tts.generate(chunk, exaggeration=exaggeration, cfg_weight=cfg_weight, temperature=temperature)
+
+        self.with_gpu_fallback(request_id, ensure_conditionals)
+        sr = self.tts.sr
         pieces = []
         started = time.time()
         for index, (chunk, pause_weight) in enumerate(chunks):
             self.check_cancel()
             send({"id": request_id, "event": "progress", "done": index, "total": len(chunks),
                   "message": "Speaking part %d of %d" % (index + 1, len(chunks))})
-            wav = tts.generate(chunk, exaggeration=exaggeration, cfg_weight=cfg_weight, temperature=temperature)
+            wav = self.with_gpu_fallback(request_id, lambda: speak(chunk))
             samples = wav.squeeze(0).detach().cpu().numpy().astype("float32")
             pieces.append(samples)
             if pause_weight > 0 and pause > 0:
@@ -277,7 +390,7 @@ class Engine:
         self.write_wav(out_path, audio, sr)
         send({"id": request_id, "event": "progress", "done": len(chunks), "total": len(chunks), "message": "Finishing"})
         return {"path": out_path, "duration": round(len(audio) / sr, 3), "sampleRate": sr,
-                "device": self.device, "parts": len(chunks), "seed": seed,
+                "device": self.device_label(), "parts": len(chunks), "seed": seed,
                 "seconds": round(time.time() - started, 2)}
 
     def encode_mp3(self, request):
@@ -312,14 +425,28 @@ class Engine:
         for path in (source, reference):
             if not os.path.exists(path):
                 raise FileNotFoundError("Audio file is missing: " + path)
-        vc = self.load_vc(request_id)
+        self.load_vc(request_id)
         self.check_cancel()
-        key = (reference, os.path.getmtime(reference))
-        if key != self.vc_reference_key:
-            vc.set_target_voice(reference)
-            self.vc_reference_key = key
         send({"id": request_id, "event": "progress", "done": 0, "total": 1, "message": "Converting the voice"})
-        wav = vc.generate(source)
+
+        def run():
+            key = (reference, os.path.getmtime(reference))
+            if key != self.vc_reference_key:
+                self.vc.set_target_voice(reference)
+                self.vc_reference_key = key
+            return self.vc.generate(source)
+
+        try:
+            wav = run()
+        except Exception as error:
+            if not is_mps_error(error):
+                raise
+            log("Conversion on GPU failed, using CPU:", repr(error))
+            self.vc = None
+            self.vc_reference_key = None
+            self.load_vc(request_id, device="cpu")
+            wav = run()
+        vc = self.vc
         samples = wav.squeeze(0).detach().cpu().numpy().astype("float32")
         self.write_wav(out_path, samples, vc.sr)
         return {"path": out_path, "duration": round(len(samples) / vc.sr, 3), "sampleRate": vc.sr}

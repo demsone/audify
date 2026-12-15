@@ -12,7 +12,7 @@ Every push builds Audify on a cloud Mac (GitHub Actions, `Build Audify`). Downlo
 2. **Voices › Clone a voice.** Record 15 to 30 seconds with the Mac's microphone (a reading prompt is shown) or import WAV, AIFF, MP3 or M4A. Audify checks the recording, picks the best 12 seconds and asks for permission and source details.
 3. **Studio.** Pick the cloned voice, write the script and Generate. Emotion intensity, pauses, steadiness, variation and up to four takes are available; Pace stays off because the model has no pace control.
 
-The engine runs hidden, uses the Apple GPU when it can, frees its memory after 5 idle minutes and stops when Audify quits. Voice samples never leave the Mac. Chatterbox adds an inaudible watermark to what it generates.
+The engine runs hidden, uses the Apple GPU when it can, frees its memory after 5 idle minutes and stops when Audify quits. On macOS before 15.1, PyTorch can't run the model's final audio step on the GPU, so that step runs on the CPU while the rest stays on the GPU; if the GPU fails at any other step, the engine moves that work to the CPU and carries on. Voice samples never leave the Mac. Chatterbox adds an inaudible watermark to what it generates.
 
 ## Editing and export
 
