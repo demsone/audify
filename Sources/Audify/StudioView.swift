@@ -8,11 +8,16 @@ struct StudioWorkspace: View {
         VStack(spacing: 0) {
             WorkspaceHeader(eyebrow: "Create", title: "Generation studio", detail: "Direct the performance, keep the takes that matter.") {
                 HStack(spacing: 9) {
-                    StatusPill(text: store.selectedModel.provider)
+                    StatusPill(text: store.selectedModel.name, color: store.selectedVoice?.isCloned == true ? AudifyTheme.violet : AudifyTheme.mint)
                     Button("Import script", systemImage: "doc.badge.plus") { store.importScript() }
-                    Button("Generate", systemImage: "sparkles") { store.generateTake() }
-                        .buttonStyle(PrimaryButtonStyle(color: AudifyTheme.coral))
-                        .disabled(store.isGenerating)
+                    if store.isGenerating {
+                        Button("Stop", systemImage: "stop.fill") { store.stopGenerating() }
+                            .buttonStyle(PrimaryButtonStyle(color: AudifyTheme.raised))
+                    } else {
+                        Button(generateLabel, systemImage: "sparkles") { store.generateTake() }
+                            .buttonStyle(PrimaryButtonStyle(color: AudifyTheme.coral))
+                            .keyboardShortcut(.return, modifiers: .command)
+                    }
                 }
             }
             Divider().overlay(AudifyTheme.line)
@@ -32,6 +37,14 @@ struct StudioWorkspace: View {
             }
         }
         .background(AudifyTheme.canvas)
+    }
+
+    private var capability: ModelCapability { store.selectedModel.capability }
+    private var cloned: Bool { store.selectedVoice?.isCloned == true }
+
+    private var generateLabel: String {
+        let count = capability.multipleTakes ? store.project.direction.takeCountValue : 1
+        return count > 1 ? "Generate \(count) takes" : "Generate"
     }
 
     private var scriptPanel: some View {
@@ -78,7 +91,12 @@ struct StudioWorkspace: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Voice").font(.caption).foregroundStyle(AudifyTheme.secondary)
                     Picker("Voice", selection: $store.project.selectedVoiceID) {
-                        ForEach(store.voices.filter { !$0.archived }) { Text($0.name).tag(Optional($0.id)) }
+                        let active = store.voices.filter { !$0.archived }
+                        let clones = active.filter(\.isCloned)
+                        if !clones.isEmpty {
+                            Section("Cloned voices") { ForEach(clones) { Text($0.name).tag(Optional($0.id)) } }
+                        }
+                        Section("Mac voices") { ForEach(active.filter { !$0.isCloned }) { Text($0.name).tag(Optional($0.id)) } }
                     }.labelsHidden()
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .leading, spacing: 6) {
@@ -90,20 +108,58 @@ struct StudioWorkspace: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Emotion").font(.caption).foregroundStyle(AudifyTheme.secondary)
                     Picker("Emotion", selection: $store.project.direction.emotion) {
-                        ForEach(["Neutral", "Warm", "Bright", "Reflective", "Urgent"], id: \.self) { Text($0) }
-                    }.labelsHidden().disabled(!store.selectedModel.capability.emotion)
+                        ForEach(DeliveryDirection.emotionPresets.map(\.name), id: \.self) { Text($0) }
+                    }
+                    .labelsHidden()
+                    .disabled(!capability.emotion)
+                    .onChange(of: store.project.direction.emotion) { _, newValue in
+                        if let preset = DeliveryDirection.emotionPresets.first(where: { $0.name == newValue }) {
+                            store.project.direction.expressivenessValue = preset.expressiveness
+                        }
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+            if cloned && !store.engine.state.isReady {
+                HStack {
+                    Label("This is a cloned voice. Install Chatterbox once to generate with it.", systemImage: "arrow.down.circle")
+                        .font(.caption).foregroundStyle(AudifyTheme.coral)
+                    Spacer()
+                    Button("Open Models") { store.section = .models }
+                }
+            }
             HStack(spacing: 18) {
-                DirectionSlider(label: "Pace", value: $store.project.direction.pace, range: 0.65...1.35)
-                DirectionSlider(label: "Energy", value: $store.project.direction.energy, range: 0...1)
-                DirectionSlider(label: "Emphasis", value: $store.project.direction.emphasis, range: 0...1)
+                if capability.emotion {
+                    DirectionSlider(label: "Emotion intensity", value: $store.project.direction.expressivenessValue, range: 0.25...1.5)
+                } else {
+                    DirectionSlider(label: "Pace", value: $store.project.direction.pace, range: 0.65...1.35)
+                        .disabled(!capability.cadence)
+                }
+                DirectionSlider(label: "Pauses", value: $store.project.direction.pauses, range: 0...1)
+                    .disabled(!capability.pauses)
+                if capability.multipleTakes {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Takes").font(.caption).foregroundStyle(AudifyTheme.secondary)
+                        Stepper("\(store.project.direction.takeCountValue)", value: $store.project.direction.takeCountValue, in: 1...4)
+                    }.frame(width: 110)
+                }
             }
             if advanced {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if capability.variation {
+                        HStack(spacing: 18) {
+                            DirectionSlider(label: "Steadiness", value: $store.project.direction.steadinessValue, range: 0...1)
+                            DirectionSlider(label: "Variation", value: $store.project.direction.variationValue, range: 0.4...1.2)
+                        }
+                        Text("Steadiness: lower is slower and looser, higher follows the reference voice more tightly. Variation: higher makes each take more different.")
+                            .font(.caption2).foregroundStyle(AudifyTheme.secondary)
+                    }
                     Text("Style notes").font(.caption).foregroundStyle(AudifyTheme.secondary)
                     TextField("For example: measured, close-mic delivery with clean pauses", text: $store.project.direction.styleNotes)
-                    Text("The selected on-device model supports generation and pace. Emotion and reference conditioning stay unavailable until a compatible model is installed.")
+                    HStack {
+                        Button("Reset direction") { store.project.direction = DeliveryDirection() }
+                        Spacer()
+                    }
+                    Text("\(store.selectedModel.name) supports: \(capability.summary.joined(separator: ", ")). Other controls stay off rather than pretend to work. Tone and style notes are saved with each take for reference.")
                         .font(.caption).foregroundStyle(AudifyTheme.secondary)
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -118,10 +174,13 @@ struct StudioWorkspace: View {
             HStack {
                 SectionHeading(title: "Takes", detail: store.generationMessage)
                 Spacer()
-                if store.isGenerating { ProgressView().controlSize(.small) }
+                if store.isGenerating && store.generationProgress == nil { ProgressView().controlSize(.small) }
                 Text("\(store.project.takes.count)").font(.caption.monospacedDigit()).foregroundStyle(AudifyTheme.secondary)
             }
             .padding(18)
+            if store.isGenerating, let progress = store.generationProgress {
+                ProgressView(value: progress).padding(.horizontal, 18).padding(.bottom, 12)
+            }
             Divider().overlay(AudifyTheme.line)
             if store.project.takes.isEmpty {
                 ContentUnavailableView("No takes yet", systemImage: "waveform.badge.plus", description: Text("Your generated performances will stay here with their exact settings."))
@@ -163,7 +222,7 @@ private struct TakeCard: View {
                 }.buttonStyle(.plain)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(take.name).font(.subheadline.weight(.semibold))
-                    Text("\(take.voiceName) · \(take.duration.formatted(.number.precision(.fractionLength(1))))s")
+                    Text("\(take.voiceName) · \(take.duration.formatted(.number.precision(.fractionLength(1))))s\(take.seed.map { " · seed \($0)" } ?? "")")
                         .font(.caption2).foregroundStyle(AudifyTheme.secondary)
                 }
                 Spacer()

@@ -1,0 +1,102 @@
+name: Voice engine smoke test
+
+# Installs the voice engine exactly as Audify.app does (pinned Python + pinned packages),
+# clones a voice from a reference recording and generates speech on a cloud Mac.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths:
+      - Resources/Engine/**
+      - Scripts/engine_smoke.py
+      - .github/workflows/engine.yml
+  pull_request:
+    paths:
+      - Resources/Engine/**
+      - Scripts/engine_smoke.py
+      - .github/workflows/engine.yml
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ENGINE_ROOT: ${{ github.workspace }}/../audify-engine
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the engine manifest
+        id: manifest
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          m = json.load(open("Resources/Engine/engine.json"))
+          print("python_url=" + m["pythonURL"])
+          print("python_sha=" + m["pythonSHA256"])
+          print("requirements=" + " ".join(m["requirements"]))
+          PY
+
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ENGINE_ROOT }}/models
+          key: engine-models-${{ hashFiles('Resources/Engine/engine.json') }}
+
+      - name: Install the private Python runtime
+        run: |
+          mkdir -p "$ENGINE_ROOT"
+          curl -fsSL -o /tmp/python.tgz "${{ steps.manifest.outputs.python_url }}"
+          echo "${{ steps.manifest.outputs.python_sha }}  /tmp/python.tgz" | shasum -a 256 -c -
+          tar -xzf /tmp/python.tgz -C "$ENGINE_ROOT"
+          rm -f "$ENGINE_ROOT"/python/lib/python3*/EXTERNALLY-MANAGED
+          "$ENGINE_ROOT/python/bin/python3" --version
+
+      - name: Install the voice engine packages
+        env:
+          PYTHONNOUSERSITE: "1"
+        run: |
+          time "$ENGINE_ROOT/python/bin/python3" -m pip install --no-input --progress-bar off --no-warn-script-location ${{ steps.manifest.outputs.requirements }}
+          du -sh "$ENGINE_ROOT/python"
+
+      - name: Engine self-test and import check
+        env:
+          PYTHONNOUSERSITE: "1"
+        run: |
+          "$ENGINE_ROOT/python/bin/python3" -u Resources/Engine/audify_engine.py selftest
+          "$ENGINE_ROOT/python/bin/python3" -u Resources/Engine/audify_engine.py check
+
+      - name: Download the model
+        env:
+          PYTHONNOUSERSITE: "1"
+          HF_HOME: ${{ env.ENGINE_ROOT }}/models
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
+        run: |
+          time "$ENGINE_ROOT/python/bin/python3" -u Resources/Engine/audify_engine.py download
+          du -sh "$ENGINE_ROOT/models"
+
+      - name: Make a reference recording
+        run: |
+          mkdir -p smoke
+          say -o smoke/reference.aiff "Good morning. I am recording a short reference so the studio can learn how I sound. I speak clearly, at an easy pace, in a quiet room. Thank you for listening to this little test."
+          afconvert -f WAVE -d LEI16 smoke/reference.aiff smoke/reference.wav
+          afinfo smoke/reference.wav | grep -E "duration|Data format"
+
+      - name: Clone and generate
+        env:
+          PYTHONNOUSERSITE: "1"
+          HF_HOME: ${{ env.ENGINE_ROOT }}/models
+          PYTORCH_ENABLE_MPS_FALLBACK: "1"
+        run: |
+          "$ENGINE_ROOT/python/bin/python3" -u Scripts/engine_smoke.py Resources/Engine/audify_engine.py "$PWD/smoke/reference.wav" "$PWD/smoke/generated.wav"
+
+      - name: Upload the generated audio
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-smoke-audio
+          path: smoke/
+          retention-days: 14

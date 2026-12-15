@@ -9,18 +9,21 @@ final class AppStore: ObservableObject {
     @Published var section: WorkspaceSection = .studio
     @Published var project = AudifyProject()
     @Published var voices: [VoiceProfile] = []
-    @Published var models: [VoiceModel] = [.system]
+    @Published var models: [VoiceModel] = [.system, .chatterbox]
     @Published var selection = SelectionRange()
     @Published var waveform: [Float] = []
     @Published var isGenerating = false
     @Published var generationMessage = "Ready"
+    @Published var generationProgress: Double?
     @Published var searchText = ""
     @Published var showingEffects = true
     @Published var errorMessage: String?
     @Published var toastMessage: String?
 
     let playback = AudioPlaybackController()
+    let engine = VoiceEngine()
     private let generator = SystemVoiceGenerator()
+    private var generationTask: Task<Void, Never>?
     private var autosaveTask: Task<Void, Never>?
     private var subscriptions: Set<AnyCancellable> = []
 
@@ -38,8 +41,17 @@ final class AppStore: ObservableObject {
         return url
     }
 
+    var voicesFolder: URL {
+        let url = applicationSupport.appendingPathComponent("Voices", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
     init() {
         playback.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &subscriptions)
+        engine.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &subscriptions)
         loadLibrary()
@@ -52,8 +64,16 @@ final class AppStore: ObservableObject {
         voices.first { $0.id == project.selectedVoiceID }
     }
 
+    /// The model follows the voice: cloned voices speak through Chatterbox, Mac voices through Apple's synthesizer.
     var selectedModel: VoiceModel {
-        models.first { $0.id == project.selectedModelID } ?? .system
+        model(for: selectedVoice)
+    }
+
+    func model(for voice: VoiceProfile?) -> VoiceModel {
+        guard let voice, voice.isCloned else { return .system }
+        var model = VoiceModel.chatterbox
+        model.installed = engine.state.isReady
+        return model
     }
 
     var activeAudio: AudioAsset? {
@@ -139,13 +159,16 @@ final class AppStore: ObservableObject {
     }
 
     func generateTake() {
+        guard !isGenerating else { return }
         let text = project.sections.first(where: { $0.id == project.selectedSectionID })?.text ?? project.script
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let voice = selectedVoice else {
             errorMessage = "Write a script and choose a voice before generating."
             return
         }
+        if voice.isCloned { generateClonedTakes(text: text, voice: voice); return }
         isGenerating = true
+        generationProgress = nil
         generationMessage = "Rendering on this Mac…"
         let takeID = UUID()
         let destination = takesURL.appendingPathComponent("\(takeID.uuidString).aiff")
@@ -166,6 +189,74 @@ final class AppStore: ObservableObject {
                 show(error)
             }
         }
+    }
+
+    private func generateClonedTakes(text: String, voice: VoiceProfile) {
+        guard engine.state.isReady else {
+            errorMessage = EngineError.notInstalled.localizedDescription
+            return
+        }
+        guard let reference = voice.referenceURL, FileManager.default.fileExists(atPath: reference.path) else {
+            show(AudifyError.missingReference(voice.name))
+            return
+        }
+        let direction = project.direction
+        let count = direction.takeCountValue
+        isGenerating = true
+        generationProgress = 0
+        generationMessage = "Preparing…"
+        generationTask = Task { [weak self] in
+            guard let self else { return }
+            var made: [TakeRecord] = []
+            do {
+                for index in 0..<count {
+                    try Task.checkCancellation()
+                    let takeID = UUID()
+                    let destination = self.takesURL.appendingPathComponent("\(takeID.uuidString).wav")
+                    let seed = Int.random(in: 1..<Int(Int32.max))
+                    let request = CloneGenerationRequest(text: text, reference: reference, destination: destination,
+                                                         exaggeration: direction.expressivenessValue, cfgWeight: direction.steadinessValue,
+                                                         temperature: direction.variationValue, pause: direction.pauseSeconds, seed: seed)
+                    let prefix = count > 1 ? "Take \(index + 1) of \(count) · " : ""
+                    let result = try await self.engine.generate(request) { progress in
+                        self.generationMessage = prefix + progress.message
+                        if let fraction = progress.fraction {
+                            self.generationProgress = (Double(index) + fraction) / Double(count)
+                        }
+                    }
+                    let duration = result.duration ?? AudioInspector.duration(of: destination)
+                    var model = VoiceModel.chatterbox
+                    model.installed = true
+                    let take = TakeRecord(id: takeID, name: "Take \(self.project.takes.count + 1)", script: text, voiceID: voice.id,
+                                          voiceName: voice.name, modelID: model.id, modelName: model.name, direction: direction,
+                                          audioURL: destination, duration: duration, seed: result.seed ?? seed, device: result.device)
+                    self.project.takes.insert(take, at: 0)
+                    made.append(take)
+                    self.scheduleAutosave()
+                }
+                if let first = made.first { self.promoteToEditor(first) }
+                self.generationMessage = count > 1 ? "\(count) takes ready" : "Take ready"
+                self.toast(count > 1 ? "\(count) takes generated" : "Take generated")
+            } catch EngineError.cancelled {
+                self.generationMessage = made.isEmpty ? "Stopped" : "Stopped after \(made.count) take\(made.count == 1 ? "" : "s")"
+            } catch is CancellationError {
+                self.generationMessage = "Stopped"
+            } catch {
+                self.generationMessage = "Generation stopped"
+                self.show(error)
+            }
+            if let warning = self.engine.warning { self.toast(warning) }
+            self.isGenerating = false
+            self.generationProgress = nil
+            self.generationTask = nil
+        }
+    }
+
+    func stopGenerating() {
+        guard isGenerating else { return }
+        generationMessage = "Stopping after this sentence…"
+        engine.cancelGeneration()
+        generationTask?.cancel()
     }
 
     func playTake(_ take: TakeRecord) {
@@ -283,6 +374,63 @@ final class AppStore: ObservableObject {
         voices.append(.init(name: name, notes: "Local macOS voice", consent: consent, sourceNote: source, systemVoiceIdentifier: identifier, preferredModelID: models.first?.id))
         saveLibrary()
         toast("Voice saved")
+    }
+
+    /// Creates a cloned voice from a recording or imported file. Consent details are required by the sheet.
+    func createClonedVoice(name: String, consent: ConsentStatus, sourceNote: String, notes: String, source: URL, windowStart: Double?) -> Bool {
+        let voiceID = UUID()
+        let folder = voicesFolder.appendingPathComponent(voiceID.uuidString, isDirectory: true)
+        let secured = source.startAccessingSecurityScopedResource()
+        defer { if secured { source.stopAccessingSecurityScopedResource() } }
+        do {
+            let prepared = try ReferenceAudio.prepare(source: source, windowStart: windowStart, voiceFolder: folder)
+            var voice = VoiceProfile(id: voiceID, name: name, folder: "Cloned Voices", tags: ["Cloned"], language: "English",
+                                     accent: "From reference", notes: notes, consent: consent, sourceNote: sourceNote,
+                                     systemVoiceIdentifier: nil, referenceURL: prepared.reference, preferredModelID: VoiceModel.chatterboxID)
+            voice.originalReferenceURL = prepared.original
+            voice.referenceAnalysis = prepared.analysis
+            voice.referenceWindowStart = prepared.windowStart
+            voice.createdAt = Date()
+            voices.insert(voice, at: 0)
+            saveLibrary()
+            project.selectedVoiceID = voice.id
+            toast("\(name) saved")
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            show(error)
+            return false
+        }
+    }
+
+    /// Re-cuts the reference from the kept original at a new start time.
+    func updateReferenceWindow(_ voice: VoiceProfile, start: Double) {
+        guard let index = voices.firstIndex(where: { $0.id == voice.id }), let original = voice.originalReferenceURL,
+              let folder = voice.referenceURL?.deletingLastPathComponent() else { return }
+        do {
+            let prepared = try ReferenceAudio.prepare(source: original, windowStart: start, voiceFolder: folder)
+            voices[index].referenceAnalysis = prepared.analysis
+            voices[index].referenceWindowStart = prepared.windowStart
+            saveLibrary()
+            toast("Reference updated")
+        } catch { show(error) }
+    }
+
+    func playReference(_ voice: VoiceProfile) {
+        guard let url = voice.referenceURL else { return }
+        do { try playback.playPause(url: url) } catch { show(error) }
+    }
+
+    func revealVoice(_ voice: VoiceProfile) {
+        guard let url = voice.referenceURL ?? voice.originalReferenceURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func renameVoice(_ voice: VoiceProfile, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = voices.firstIndex(where: { $0.id == voice.id }) else { return }
+        voices[index].name = trimmed
+        saveLibrary()
     }
 
     func duplicateVoice(_ voice: VoiceProfile) {

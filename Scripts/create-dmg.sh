@@ -4,11 +4,12 @@ set -euo pipefail
 SCRIPT_DIR="${0:A:h}"
 PROJECT_ROOT="${SCRIPT_DIR:h}"
 STAGING="$PROJECT_ROOT/build/dmg-root"
-DMG_PATH="$PROJECT_ROOT/build/Audify-0.1.0.dmg"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PROJECT_ROOT/Resources/Info.plist")"
+DMG_PATH="$PROJECT_ROOT/build/Audify-$VERSION.dmg"
 
 "$SCRIPT_DIR/build-app.sh"
 
-if [[ "$STAGING" != "$PROJECT_ROOT/build/dmg-root" || "$DMG_PATH" != "$PROJECT_ROOT/build/Audify-0.1.0.dmg" ]]; then
+if [[ "$STAGING" != "$PROJECT_ROOT/build/dmg-root" || "$DMG_PATH" != "$PROJECT_ROOT/build/Audify-$VERSION.dmg" ]]; then
   print -u2 "Unexpected installer output path. Packaging stopped."
   exit 1
 fi

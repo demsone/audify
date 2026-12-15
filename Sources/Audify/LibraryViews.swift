@@ -49,13 +49,18 @@ private struct HomeAction: View {
 struct VoiceLibraryWorkspace: View {
     @ObservedObject var store: AppStore
     @State private var showingNewVoice = false
+    @State private var showingClone = false
     var filteredVoices: [VoiceProfile] {
         store.voices.filter { !$0.archived && (store.searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(store.searchText) || $0.tags.joined().localizedCaseInsensitiveContains(store.searchText)) }
     }
     var body: some View {
         VStack(spacing: 0) {
             WorkspaceHeader(eyebrow: "Library", title: "Voices", detail: "Permission, source, and reference details stay with every voice.") {
-                HStack { TextField("Search voices", text: $store.searchText).textFieldStyle(.roundedBorder).frame(width: 210); Button("Add voice", systemImage: "plus") { showingNewVoice = true }.buttonStyle(PrimaryButtonStyle()) }
+                HStack {
+                    TextField("Search voices", text: $store.searchText).textFieldStyle(.roundedBorder).frame(width: 210)
+                    Button("Add Mac voice…") { showingNewVoice = true }
+                    Button("Clone a voice", systemImage: "waveform.badge.plus") { showingClone = true }.buttonStyle(PrimaryButtonStyle(color: AudifyTheme.violet))
+                }
             }
             Divider().overlay(AudifyTheme.line)
             if filteredVoices.isEmpty {
@@ -69,23 +74,65 @@ struct VoiceLibraryWorkspace: View {
             }
         }
         .sheet(isPresented: $showingNewVoice) { NewVoiceSheet(store: store) }
+        .sheet(isPresented: $showingClone) { CloneVoiceSheet(store: store) }
     }
 }
 
 private struct VoiceCard: View {
     @ObservedObject var store: AppStore; let voice: VoiceProfile
+    @State private var renaming = false
+    @State private var newName = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
-                ZStack { Circle().fill(LinearGradient(colors: [AudifyTheme.signal, AudifyTheme.violet], startPoint: .topLeading, endPoint: .bottomTrailing)); Text(String(voice.name.prefix(1))).font(.headline) }.frame(width: 38, height: 38)
-                VStack(alignment: .leading, spacing: 2) { Text(voice.name).font(.headline); Text(voice.accent).font(.caption).foregroundStyle(AudifyTheme.secondary) }
+                ZStack {
+                    Circle().fill(LinearGradient(colors: voice.isCloned ? [AudifyTheme.violet, AudifyTheme.coral] : [AudifyTheme.signal, AudifyTheme.violet], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Text(String(voice.name.prefix(1))).font(.headline)
+                }.frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(voice.name).font(.headline).lineLimit(1)
+                    Text(voice.isCloned ? "Cloned · Chatterbox" : "Mac voice · \(voice.accent)").font(.caption).foregroundStyle(AudifyTheme.secondary)
+                }
                 Spacer()
-                Menu { Button("Duplicate") { store.duplicateVoice(voice) }; Button("Archive", role: .destructive) { store.archiveVoice(voice) } } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton)
+                Menu {
+                    Button("Rename…") { newName = voice.name; renaming = true }
+                    Button("Duplicate") { store.duplicateVoice(voice) }
+                    if voice.isCloned { Button("Show recording in Finder") { store.revealVoice(voice) } }
+                    Divider()
+                    Button("Archive", role: .destructive) { store.archiveVoice(voice) }
+                } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).frame(width: 26)
             }
-            MiniWaveform(seed: voice.id.hashValue)
-            HStack { StatusPill(text: voice.consent.rawValue, color: AudifyTheme.mint); Spacer(); Button { store.project.selectedVoiceID = voice.id; store.section = .studio } label: { Image(systemName: "arrow.right.circle.fill").font(.title3) }.buttonStyle(.plain).foregroundStyle(AudifyTheme.signal) }
+            if voice.isCloned {
+                HStack(spacing: 8) {
+                    Button { store.playReference(voice) } label: { Label("Reference", systemImage: "play.circle") }.buttonStyle(.borderless)
+                    Spacer()
+                    if let analysis = voice.referenceAnalysis { GradePill(grade: analysis.grade) }
+                }
+                if let issue = voice.referenceAnalysis?.issues.first {
+                    Text(issue).font(.caption2).foregroundStyle(AudifyTheme.secondary).lineLimit(2)
+                }
+                if !store.engine.state.isReady {
+                    Label("Install Chatterbox in Models to speak with this voice", systemImage: "arrow.down.circle")
+                        .font(.caption2).foregroundStyle(AudifyTheme.coral)
+                        .onTapGesture { store.section = .models }
+                }
+            } else {
+                MiniWaveform(seed: voice.id.hashValue)
+            }
+            HStack {
+                StatusPill(text: voice.consent.rawValue, color: AudifyTheme.mint)
+                Spacer()
+                Button { store.project.selectedVoiceID = voice.id; store.section = .studio } label: { Image(systemName: "arrow.right.circle.fill").font(.title3) }
+                    .buttonStyle(.plain).foregroundStyle(AudifyTheme.signal).help("Use in Studio")
+            }
             Text(voice.sourceNote).font(.caption2).foregroundStyle(AudifyTheme.secondary).lineLimit(2)
-        }.audifyPanel()
+        }
+        .audifyPanel()
+        .alert("Rename voice", isPresented: $renaming) {
+            TextField("Name", text: $newName)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { store.renameVoice(voice, to: newName) }
+        }
     }
 }
 
@@ -162,9 +209,17 @@ struct ModelsWorkspace: View {
     @ObservedObject var store: AppStore
     var body: some View {
         VStack(spacing: 0) {
-            WorkspaceHeader(eyebrow: "Engine", title: "Models", detail: "Install, inspect, and choose voice engines without managing files by hand.") { Button("Import model…", systemImage: "square.and.arrow.down") {}.disabled(true) }
+            WorkspaceHeader(eyebrow: "Engine", title: "Models", detail: "Install, inspect, and remove voice engines without managing files by hand.") { EmptyView() }
             Divider().overlay(AudifyTheme.line)
-            ScrollView { VStack(spacing: 12) { ForEach(store.models) { model in ModelCard(model: model, selected: store.project.selectedModelID == model.id) { store.project.selectedModelID = model.id } }; ModelComingSoon(name: "Reference Voice", detail: "Voice cloning and reference conditioning", capabilities: "Reference · conversion · emotion"); ModelComingSoon(name: "Vocal Restoration", detail: "Noise removal and vocal enhancement", capabilities: "Enhance · de-ess · room reduction") }.padding(22) }
+            ScrollView {
+                VStack(spacing: 12) {
+                    ModelCard(model: .system, selected: !(store.selectedVoice?.isCloned ?? false)) { store.section = .voices }
+                    EngineModelCard(engine: store.engine)
+                    ModelComingSoon(name: "Vocal Restoration", detail: "Noise removal and vocal enhancement", capabilities: "Enhance · de-ess · room reduction")
+                    Text("Audify picks the model from the voice you choose: Mac voices use Apple System Voice, cloned voices use Chatterbox.")
+                        .font(.caption).foregroundStyle(AudifyTheme.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(22)
+            }
         }
     }
 }
@@ -175,14 +230,13 @@ private struct ModelCard: View {
         HStack(spacing: 16) {
             Image(systemName: "cpu.fill").font(.title2).foregroundStyle(AudifyTheme.signal).frame(width: 44, height: 44).background(AudifyTheme.signal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 4) {
-                HStack { Text(model.name).font(.headline); StatusPill(text: model.installed ? "Installed" : "Available") }
+                HStack { Text(model.name).font(.headline); StatusPill(text: "Built in") }
                 Text(model.detail).font(.caption).foregroundStyle(AudifyTheme.secondary)
-                Text("Generation · pace · local processing").font(.caption2).foregroundStyle(AudifyTheme.violet)
+                Text(model.capability.summary.joined(separator: " · ")).font(.caption2).foregroundStyle(AudifyTheme.violet)
             }
             Spacer()
-            Text(model.diskSize).font(.caption).foregroundStyle(AudifyTheme.secondary)
-            if selected { Button("Selected", action: action).disabled(true).buttonStyle(.bordered) }
-            else { Button("Use model", action: action).buttonStyle(PrimaryButtonStyle()) }
+            if selected { StatusPill(text: "In use", color: AudifyTheme.signal) }
+            Button("Mac voices", action: action)
         }.audifyPanel()
     }
 }
@@ -198,7 +252,11 @@ struct SettingsWorkspace: View {
             Form {
                 Section("Library") { LabeledContent("Managed storage") { Button("Show in Finder") { store.revealLibrary() } }; Text("Imported audio and generated takes are stored in Audify's Application Support folder.").foregroundStyle(AudifyTheme.secondary) }
                 Section("Safety") { Text("Audify only permits your own voice, licensed voices, or voices with documented permission. Consent notes remain attached to voice records.").foregroundStyle(AudifyTheme.secondary) }
-                Section("About") { LabeledContent("Version", value: "0.1.0 Foundation"); LabeledContent("Audio engine", value: "Apple AVFoundation") }
+                Section("About") {
+                    LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development")
+                    LabeledContent("Audio engine", value: "Apple AVFoundation")
+                    LabeledContent("Voice cloning", value: store.engine.state.isReady ? "Chatterbox \(store.engine.record?.chatterbox ?? "") on \(store.engine.deviceDescription)" : "Not installed")
+                }
             }.formStyle(.grouped).padding(12)
         }.background(AudifyTheme.canvas)
     }

@@ -59,12 +59,14 @@ struct StatusPill: View {
 
 struct PrimaryButtonStyle: ButtonStyle {
     var color: Color = AudifyTheme.signal
+    @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .opacity(isEnabled ? 1 : 0.5)
             .font(.system(size: 13, weight: .semibold, design: .rounded))
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(color.opacity(configuration.isPressed ? 0.72 : 1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(color.opacity(isEnabled ? (configuration.isPressed ? 0.72 : 1) : 0.35), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .foregroundStyle(.white)
     }
 }

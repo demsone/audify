@@ -36,6 +36,25 @@ struct ModelCapability: Codable, Hashable {
     var emotion = false
     var accent = false
     var enhancement = false
+    var pauses = false
+    var variation = false
+    var multipleTakes = false
+
+    /// Plain-language list of what this model really does, for model cards and the Studio.
+    var summary: [String] {
+        var items: [String] = []
+        if generation { items.append("Speech generation") }
+        if referenceVoice { items.append("Voice cloning from a reference") }
+        if emotion { items.append("Emotion intensity") }
+        if cadence { items.append("Pace") }
+        if pauses { items.append("Pause length") }
+        if variation { items.append("Take variation") }
+        if multipleTakes { items.append("Several takes at once") }
+        if voiceConversion { items.append("Voice conversion") }
+        if pitch { items.append("Pitch") }
+        if enhancement { items.append("Enhancement") }
+        return items
+    }
 }
 
 struct VoiceModel: Identifiable, Codable, Hashable {
@@ -47,13 +66,28 @@ struct VoiceModel: Identifiable, Codable, Hashable {
     var diskSize: String
     var capability: ModelCapability
 
+    static let systemID = UUID(uuidString: "6A1D2C3E-0000-4000-8000-000000000001")!
+    static let chatterboxID = UUID(uuidString: "6A1D2C3E-0000-4000-8000-000000000002")!
+
     static let system = VoiceModel(
+        id: systemID,
         name: "Apple System Voice",
         provider: "On-device",
         detail: "Fast local drafts using the voices installed in macOS.",
         installed: true,
         diskSize: "Built in",
         capability: .init(generation: true, referenceVoice: false, voiceConversion: false, pitch: false, formant: false, cadence: true, emotion: false, accent: false, enhancement: false)
+    )
+
+    /// Local voice cloning. "installed" is decided at runtime by VoiceEngine.
+    static let chatterbox = VoiceModel(
+        id: chatterboxID,
+        name: "Chatterbox",
+        provider: "On-device cloning",
+        detail: "Clones a voice from a short recording and speaks any script with it. Runs privately on this Mac; recordings never leave it.",
+        installed: false,
+        diskSize: "About 5.5 GB",
+        capability: .init(generation: true, referenceVoice: true, voiceConversion: false, pitch: false, formant: false, cadence: false, emotion: true, accent: false, enhancement: false, pauses: true, variation: true, multipleTakes: true)
     )
 }
 
@@ -79,6 +113,14 @@ struct VoiceProfile: Identifiable, Codable, Hashable {
     var preferredModelID: UUID?
     var archived = false
     var favourite = false
+    // Added in 0.2.0. Optional so voice libraries saved by 0.1.0 still load.
+    var originalReferenceURL: URL?
+    var referenceAnalysis: ReferenceAnalysis?
+    var referenceWindowStart: Double?
+    var createdAt: Date?
+
+    /// A voice made from a reference recording, spoken by the cloning model.
+    var isCloned: Bool { referenceURL != nil }
 }
 
 struct DeliveryDirection: Codable, Hashable {
@@ -90,6 +132,25 @@ struct DeliveryDirection: Codable, Hashable {
     var pauses = 0.4
     var pronunciation = ""
     var styleNotes = ""
+    // Added in 0.2.0 for the cloning model. Optional so older projects still open.
+    var expressiveness: Double?
+    var steadiness: Double?
+    var variation: Double?
+    var takeCount: Int?
+
+    /// Chatterbox "exaggeration": 0.25 is flat, 0.5 natural, above 1 very dramatic.
+    var expressivenessValue: Double { get { expressiveness ?? 0.5 } set { expressiveness = newValue } }
+    /// Chatterbox "cfg weight": lower is slower and looser, higher follows the reference more tightly.
+    var steadinessValue: Double { get { steadiness ?? 0.5 } set { steadiness = newValue } }
+    /// Chatterbox "temperature".
+    var variationValue: Double { get { variation ?? 0.8 } set { variation = newValue } }
+    var takeCountValue: Int { get { min(4, max(1, takeCount ?? 1)) } set { takeCount = min(4, max(1, newValue)) } }
+    /// Silence between sentences, in seconds.
+    var pauseSeconds: Double { 0.1 + pauses * 0.8 }
+
+    static let emotionPresets: [(name: String, expressiveness: Double)] = [
+        ("Neutral", 0.5), ("Calm", 0.35), ("Warm", 0.6), ("Bright", 0.8), ("Reflective", 0.4), ("Urgent", 1.0), ("Dramatic", 1.3)
+    ]
 }
 
 struct ScriptSection: Identifiable, Codable, Hashable {
@@ -112,6 +173,9 @@ struct TakeRecord: Identifiable, Codable, Hashable {
     var duration: Double
     var favourite = false
     var promoted = false
+    // Added in 0.2.0: what is needed to reproduce a cloned take exactly.
+    var seed: Int?
+    var device: String?
 }
 
 enum EditKind: String, CaseIterable, Codable, Identifiable {
@@ -199,6 +263,8 @@ enum AudifyError: LocalizedError {
     case noSelection
     case generationFailed
     case unsupportedExport(String)
+    case recordingFailed
+    case missingReference(String)
 
     var errorDescription: String? {
         switch self {
@@ -206,6 +272,8 @@ enum AudifyError: LocalizedError {
         case .noSelection: "Drag across the waveform to select a range first."
         case .generationFailed: "The system voice could not create this take. Try another installed voice."
         case .unsupportedExport(let format): "This Mac has no \(format) encoder available. Choose WAV, AIFF, or M4A."
+        case .recordingFailed: "Audify could not start recording. Check that a microphone is connected and allowed in System Settings › Privacy & Security › Microphone."
+        case .missingReference(let name): "The reference recording for \(name) is missing. Open Voices and record or import it again."
         }
     }
 }

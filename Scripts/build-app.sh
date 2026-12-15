@@ -33,6 +33,7 @@ fi
 /bin/mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 /usr/bin/ditto "$BIN_PATH/Audify" "$APP_PATH/Contents/MacOS/Audify"
 /usr/bin/ditto "$PROJECT_ROOT/Resources/Info.plist" "$APP_PATH/Contents/Info.plist"
+/usr/bin/ditto "$PROJECT_ROOT/Resources/Engine" "$APP_PATH/Contents/Resources/Engine"
 
 ICONSET="$PROJECT_ROOT/build/Audify.iconset"
 if [[ "$ICONSET" != "$PROJECT_ROOT/build/Audify.iconset" ]]; then
