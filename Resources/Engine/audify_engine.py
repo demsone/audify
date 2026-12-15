@@ -213,9 +213,13 @@ class Engine:
             import chatterbox  # noqa: F401
             from importlib.metadata import version
 
+            import perth
+
             info["torch"] = torch.__version__
             info["chatterbox"] = version("chatterbox-tts")
             info["mps"] = bool(torch.backends.mps.is_available())
+            if perth.PerthImplicitWatermarker is None:
+                info["importError"] = "The audio watermark component did not load (perth)."
         except Exception as error:
             info["importError"] = repr(error)
         return info

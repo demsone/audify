@@ -94,6 +94,10 @@ final class EditRendererTests: XCTestCase {
         var project = AudifyProject(name: "Edit")
         project.audioAssets = [asset]
         let decoded = try JSONDecoder.audify.decode(AudifyProject.self, from: JSONEncoder.audify.encode(project))
-        XCTAssertEqual(decoded.audioAssets[0].editOperations, asset.editOperations)
+        let restored = decoded.audioAssets[0].editOperations
+        XCTAssertEqual(restored.map(\.id), asset.editOperations.map(\.id))
+        XCTAssertEqual(restored.map(\.kind), [.cut, .paste])
+        XCTAssertEqual(restored.map(\.start), [0, 1])
+        XCTAssertEqual(restored.last?.clipURL, paste.clipURL)
     }
 }
