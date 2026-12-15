@@ -21,12 +21,37 @@ final class AudioPlaybackController: NSObject, ObservableObject, AVAudioPlayerDe
     }
 
     func playPause(url: URL, selection: SelectionRange? = nil) throws {
-        if player == nil || player?.url != url { try load(url) }
+        if player == nil || player?.url != url {
+            let resume = currentTime
+            try load(url)
+            if let player, resume > 0, resume < player.duration { player.currentTime = resume; currentTime = resume }
+        }
         if isPlaying { pause(); return }
         if let selection, selection.isValid { self.selection = selection; player?.currentTime = selection.start }
-        else { self.selection = SelectionRange(start: 0, end: player?.duration ?? 0) }
+        else {
+            self.selection = SelectionRange(start: 0, end: player?.duration ?? 0)
+            if let player, player.currentTime >= player.duration - 0.01 { player.currentTime = 0 }
+        }
         isLooping = false
         startPlayback()
+    }
+
+    /// Moves the playhead without starting playback.
+    func seek(to seconds: Double) {
+        let clamped = max(0, min(seconds, player?.duration ?? seconds))
+        player?.currentTime = clamped
+        currentTime = clamped
+        if isPlaying && isLooping == false && selection.isValid && clamped >= selection.end {
+            selection = SelectionRange(start: 0, end: player?.duration ?? 0)
+        }
+    }
+
+    /// Forgets the loaded file (after a re-render) but keeps the playhead position.
+    func unload() {
+        let position = currentTime
+        stop()
+        player = nil
+        currentTime = position
     }
 
     func playSelection(url: URL, selection: SelectionRange, loop: Bool) throws {

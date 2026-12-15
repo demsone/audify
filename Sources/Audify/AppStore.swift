@@ -18,6 +18,15 @@ final class AppStore: ObservableObject {
     @Published var searchText = ""
     @Published var showingEffects = true
     @Published var errorMessage: String?
+    @Published private(set) var timelineDuration: Double = 0
+    @Published private(set) var markers: [Double] = []
+    @Published private(set) var isRendering = false
+    @Published private(set) var redoStack: [EditOperation] = []
+    @Published private(set) var clipboardClip: URL?
+    private(set) var renderedURL: URL?
+    private var renderedData: AudioData?
+    private var sourceCache: (url: URL, data: AudioData)?
+    private var renderTask: Task<Void, Never>?
     @Published var toastMessage: String?
 
     let playback = AudioPlaybackController()
@@ -35,6 +44,16 @@ final class AppStore: ObservableObject {
     }
 
     private var libraryURL: URL { applicationSupport.appendingPathComponent("Library.json") }
+    private var rendersURL: URL {
+        let url = applicationSupport.appendingPathComponent("Renders", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    private var clipsURL: URL {
+        let url = applicationSupport.appendingPathComponent("Audio/Clips", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
     private var takesURL: URL {
         let url = applicationSupport.appendingPathComponent("Takes", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -311,38 +330,176 @@ final class AppStore: ObservableObject {
 
     func reloadActiveAudio() {
         playback.stop()
-        guard let activeAudio else { waveform = []; selection = .init(); return }
-        waveform = AudioInspector.waveform(url: activeAudio.sourceURL)
-        selection = SelectionRange(start: 0, end: min(activeAudio.duration, max(0.5, activeAudio.duration * 0.3)))
+        redoStack = []
+        guard activeAudio != nil else {
+            waveform = []; selection = .init(); timelineDuration = 0; markers = []; renderedURL = nil; renderedData = nil
+            return
+        }
+        rerender(resetSelection: true)
     }
 
+    /// Replays the active audio's edit list over its untouched source and refreshes waveform and playback.
+    func rerender(resetSelection: Bool = false) {
+        guard let asset = activeAudio else { return }
+        renderTask?.cancel()
+        let id = asset.id
+        let source = asset.sourceURL
+        let operations = asset.editOperations
+        let cached = sourceCache?.url == source ? sourceCache?.data : nil
+        let destination = rendersURL.appendingPathComponent("\(id.uuidString)-\(UUID().uuidString.prefix(8)).wav")
+        isRendering = true
+        renderTask = Task { [weak self] in
+            do {
+                let output = try await Task.detached(priority: .userInitiated) { () throws -> (AudioData, RenderedAudio, [Float]) in
+                    let data = try cached ?? AudioData.load(source)
+                    let rendered = EditRenderer.render(data, operations: operations)
+                    try rendered.audio.write(to: destination)
+                    return (data, rendered, rendered.audio.peaks(bins: 16_000))
+                }.value
+                guard let self else { return }
+                guard !Task.isCancelled, self.activeAudio?.id == id else {
+                    try? FileManager.default.removeItem(at: destination)
+                    return
+                }
+                self.sourceCache = (source, output.0)
+                self.playback.unload()
+                if let old = self.renderedURL, old != destination { try? FileManager.default.removeItem(at: old) }
+                self.renderedURL = destination
+                self.renderedData = output.1.audio
+                self.waveform = output.2
+                self.markers = output.1.markers
+                self.timelineDuration = output.1.audio.duration
+                if resetSelection {
+                    self.selection = SelectionRange(start: 0, end: min(self.timelineDuration, max(0.5, self.timelineDuration * 0.3)))
+                    self.playback.seek(to: 0)
+                } else {
+                    self.selection.clamp(to: self.timelineDuration)
+                    if self.playback.currentTime > self.timelineDuration { self.playback.seek(to: 0) }
+                }
+                self.isRendering = false
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.isRendering = false
+                self.show(error)
+            }
+        }
+    }
+
+    private var playbackURL: URL? { renderedURL ?? activeAudio?.sourceURL }
+
     func playPause() {
-        guard let audio = activeAudio else { show(AudifyError.noAudio); return }
-        do { try playback.playPause(url: audio.sourceURL) } catch { show(error) }
+        guard let url = playbackURL else { show(AudifyError.noAudio); return }
+        do { try playback.playPause(url: url) } catch { show(error) }
     }
 
     func playSelection(loop: Bool) {
-        guard let audio = activeAudio else { show(AudifyError.noAudio); return }
-        do { try playback.playSelection(url: audio.sourceURL, selection: selection, loop: loop) } catch { show(error) }
+        guard let url = playbackURL else { show(AudifyError.noAudio); return }
+        do { try playback.playSelection(url: url, selection: selection, loop: loop) } catch { show(error) }
+    }
+
+    func seek(to seconds: Double) {
+        if renderedURL != nil, let url = playbackURL, !playback.isPlaying {
+            try? playback.playPause(url: url)
+            playback.pause()
+        }
+        playback.seek(to: seconds)
+    }
+
+    func selectAll() {
+        guard timelineDuration > 0 else { return }
+        selection = SelectionRange(start: 0, end: timelineDuration)
+    }
+
+    private func appendEdit(_ operation: EditOperation) {
+        guard let id = project.activeAudioID, let index = project.audioAssets.firstIndex(where: { $0.id == id }) else {
+            show(AudifyError.noAudio); return
+        }
+        project.audioAssets[index].editOperations.append(operation)
+        redoStack = []
+        scheduleAutosave()
+        rerender()
     }
 
     func addEdit(_ kind: EditKind, amount: Double = 1) {
-        guard selection.isValid, let id = project.activeAudioID,
-              let index = project.audioAssets.firstIndex(where: { $0.id == id }) else {
-            show(AudifyError.noSelection); return
+        if kind == .split { addMarker(); return }
+        guard selection.isValid else { show(AudifyError.noSelection); return }
+        if kind == .cut { copySelection(announce: false) }
+        playback.stop()
+        appendEdit(EditOperation(kind: kind, start: selection.start, end: selection.end, amount: amount))
+        switch kind {
+        case .cut, .delete: selection = SelectionRange(start: selection.start, end: selection.start)
+        case .trim: selection = SelectionRange(start: 0, end: selection.duration)
+        default: break
         }
-        project.audioAssets[index].editOperations.append(.init(kind: kind, start: selection.start, end: selection.end, amount: amount))
-        scheduleAutosave()
-        toast("\(kind.rawValue) added")
+        toast(kind == .gain ? EditOperation(kind: .gain, start: 0, end: 0, amount: amount).summary : "\(kind.rawValue) applied")
     }
+
+    func addMarker() {
+        let position = playback.currentTime > 0 ? playback.currentTime : selection.start
+        appendEdit(EditOperation(kind: .split, start: position, end: position))
+        toast("Marker added")
+    }
+
+    func applyGain(decibels: Double) {
+        addEdit(.gain, amount: pow(10, decibels / 20))
+    }
+
+    func copySelection(announce: Bool = true) {
+        guard selection.isValid, let data = renderedData else { show(AudifyError.noSelection); return }
+        let clip = data.slice(seconds: selection)
+        let url = clipsURL.appendingPathComponent("clip-\(UUID().uuidString).wav")
+        do {
+            try clip.write(to: url)
+            clipboardClip = url
+            if announce { toast("Copied \(selection.duration.formatted(.number.precision(.fractionLength(1)))) s") }
+        } catch { show(error) }
+    }
+
+    func cutSelection() { addEdit(.cut) }
+
+    func paste() {
+        guard let clip = clipboardClip else { toast("Copy a selection first"); return }
+        let start = selection.isValid ? selection.start : playback.currentTime
+        let end = selection.isValid ? selection.end : start
+        var operation = EditOperation(kind: .paste, start: start, end: end)
+        operation.clipURL = clip
+        playback.stop()
+        appendEdit(operation)
+        toast("Pasted")
+    }
+
+    var canUndo: Bool { !(activeAudio?.editOperations.isEmpty ?? true) }
+    var canRedo: Bool { !redoStack.isEmpty }
 
     func undoEdit() {
         guard let id = project.activeAudioID,
               let index = project.audioAssets.firstIndex(where: { $0.id == id }),
-              !project.audioAssets[index].editOperations.isEmpty else { return }
-        project.audioAssets[index].editOperations.removeLast()
+              let last = project.audioAssets[index].editOperations.popLast() else { return }
+        redoStack.append(last)
+        playback.stop()
         scheduleAutosave()
-        toast("Last edit removed")
+        rerender()
+        toast("Undid \(last.summary.lowercased())")
+    }
+
+    func redoEdit() {
+        guard let id = project.activeAudioID,
+              let index = project.audioAssets.firstIndex(where: { $0.id == id }),
+              let next = redoStack.popLast() else { return }
+        project.audioAssets[index].editOperations.append(next)
+        playback.stop()
+        scheduleAutosave()
+        rerender()
+        toast("Redid \(next.summary.lowercased())")
+    }
+
+    func removeEdit(_ operation: EditOperation) {
+        guard let id = project.activeAudioID,
+              let index = project.audioAssets.firstIndex(where: { $0.id == id }) else { return }
+        project.audioAssets[index].editOperations.removeAll { $0.id == operation.id }
+        redoStack = []
+        scheduleAutosave()
+        rerender()
     }
 
     func updateEffects(_ effects: EffectSettings) {
@@ -356,13 +513,16 @@ final class AppStore: ObservableObject {
     func exportMaster() { export(selection: nil) }
 
     private func export(selection: SelectionRange?) {
-        guard let audio = activeAudio else { show(AudifyError.noAudio); return }
+        guard let audio = activeAudio, let data = renderedData else { show(AudifyError.noAudio); return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.wav, .aiff]
         panel.nameFieldStringValue = "\(audio.name)-\(selection == nil ? "master" : "selection").wav"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try AudioExporter.exportPCM(source: audio.sourceURL, destination: url, selection: selection, operations: audio.editOperations)
+            let output = selection.map { data.slice(seconds: $0) } ?? data
+            guard output.frameCount > 0 else { throw AudifyError.noSelection }
+            let kind: AudioData.FileKind = ["aif", "aiff"].contains(url.pathExtension.lowercased()) ? .aiff : .wav
+            try output.write(to: url, kind: kind)
             project.exportHistory.append(url)
             scheduleAutosave()
             NSWorkspace.shared.activateFileViewerSelecting([url])

@@ -190,6 +190,7 @@ enum EditKind: String, CaseIterable, Codable, Identifiable {
     case gain = "Gain"
     case normalize = "Normalize"
     case crossfade = "Crossfade"
+    case paste = "Paste"
     var id: String { rawValue }
 }
 
@@ -200,6 +201,18 @@ struct EditOperation: Identifiable, Codable, Hashable {
     var end: Double
     var amount: Double = 1
     var createdAt: Date = Date()
+    /// For paste: the copied audio, kept in Audify's library so the edit replays after reopening.
+    var clipURL: URL?
+
+    var summary: String {
+        switch kind {
+        case .gain:
+            let decibels = 20 * log10(max(0.0001, amount))
+            return String(format: "Gain %+.1f dB", decibels)
+        case .split: return "Marker"
+        default: return kind.rawValue
+        }
+    }
 }
 
 struct EffectSettings: Codable, Hashable {

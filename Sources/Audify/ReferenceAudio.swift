@@ -221,8 +221,14 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
         lastRecording = url
         isRecording = true
         elapsed = 0
+        startMeterTimer()
+    }
+
+    private func startMeterTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(timeInterval: 0.05, target: self, selector: #selector(tickTimer), userInfo: nil, repeats: true)
+        let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(tickTimer), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     @discardableResult
