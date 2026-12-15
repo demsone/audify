@@ -213,6 +213,7 @@ class Engine:
             import chatterbox  # noqa: F401
             from importlib.metadata import version
 
+            import lameenc  # noqa: F401  (MP3 export)
             import perth
 
             info["torch"] = torch.__version__
@@ -279,6 +280,30 @@ class Engine:
                 "device": self.device, "parts": len(chunks), "seed": seed,
                 "seconds": round(time.time() - started, 2)}
 
+    def encode_mp3(self, request):
+        """Encodes a WAV file to MP3 with LAME (lameenc)."""
+        import lameenc
+        import numpy as np
+        import soundfile as sf
+
+        source = request["source"]
+        out_path = request["out"]
+        bitrate = int(request.get("bitrate", 192))
+        samples, sample_rate = sf.read(source, dtype="float32", always_2d=True)
+        channels = min(2, samples.shape[1])
+        pcm = (np.clip(samples[:, :channels], -1, 1) * 32767).astype("<i2")
+        encoder = lameenc.Encoder()
+        encoder.set_bit_rate(bitrate)
+        encoder.set_in_sample_rate(int(sample_rate))
+        encoder.set_channels(channels)
+        encoder.set_quality(2)
+        data = encoder.encode(pcm.tobytes()) + encoder.flush()
+        tmp = out_path + ".partial"
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, out_path)
+        return {"path": out_path, "duration": round(len(samples) / sample_rate, 3)}
+
     def convert(self, request):
         request_id = request.get("id")
         source = request["source"]
@@ -319,7 +344,8 @@ def serve():
             engine.cancel_event.clear()
             try:
                 handler = {"status": engine.status, "load": engine.load,
-                           "generate": engine.generate, "convert": engine.convert}.get(command)
+                           "generate": engine.generate, "convert": engine.convert,
+                           "encode_mp3": engine.encode_mp3}.get(command)
                 if handler is None:
                     raise ValueError("Unknown command: %s" % command)
                 result = handler(request)

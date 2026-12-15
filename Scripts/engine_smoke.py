@@ -48,6 +48,14 @@ def main():
     print("generated %.1fs of audio in %.1fs on %s" % (seconds, elapsed, result["result"]["device"]))
     assert seconds > 2, "generated audio is too short"
 
+    send({"id": "m", "cmd": "encode_mp3", "source": output, "out": output.replace(".wav", ".mp3"), "bitrate": 192})
+    mp3 = wait_for("m")
+    assert mp3["ok"], mp3
+
+    send({"id": "v", "cmd": "convert", "source": output, "reference": reference, "out": output.replace(".wav", "-converted.wav")})
+    converted = wait_for("v")
+    assert converted["ok"], converted
+
     send({"id": "x", "cmd": "shutdown"})
     wait_for("x")
     engine.wait(timeout=60)

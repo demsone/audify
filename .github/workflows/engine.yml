@@ -37,8 +37,9 @@ jobs:
           m = json.load(open("Resources/Engine/engine.json"))
           print("python_url=" + m["pythonURL"])
           print("python_sha=" + m["pythonSHA256"])
-          print("requirements=" + " ".join(m["requirements"]))
+          open("/tmp/engine-requirements.txt", "w").write("\n".join(m["requirements"]) + "\n")
           PY
+          cat /tmp/engine-requirements.txt
 
       - name: Cache model weights
         uses: actions/cache@v4
@@ -59,7 +60,7 @@ jobs:
         env:
           PYTHONNOUSERSITE: "1"
         run: |
-          time "$ENGINE_ROOT/python/bin/python3" -m pip install --no-input --progress-bar off --no-warn-script-location ${{ steps.manifest.outputs.requirements }}
+          time "$ENGINE_ROOT/python/bin/python3" -m pip install --no-input --progress-bar off --no-warn-script-location -r /tmp/engine-requirements.txt
           du -sh "$ENGINE_ROOT/python"
 
       - name: Engine self-test and import check
