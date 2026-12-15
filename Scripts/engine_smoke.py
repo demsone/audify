@@ -8,7 +8,6 @@ import json
 import subprocess
 import sys
 import time
-import wave
 
 
 def main():
@@ -43,10 +42,15 @@ def main():
     assert result["ok"], result
     elapsed = time.time() - started
 
-    with wave.open(output) as audio:
-        seconds = audio.getnframes() / audio.getframerate()
-    print("generated %.1fs of audio in %.1fs on %s" % (seconds, elapsed, result["result"]["device"]))
+    import numpy as np
+    import soundfile as sf
+
+    samples, rate = sf.read(output, dtype="float32")
+    seconds = len(samples) / rate
+    rms = float(np.sqrt(np.mean(np.square(samples))))
+    print("generated %.1fs of audio in %.1fs on %s (rms %.3f)" % (seconds, elapsed, result["result"]["device"], rms))
     assert seconds > 2, "generated audio is too short"
+    assert rms > 0.01, "generated audio is silent"
 
     send({"id": "m", "cmd": "encode_mp3", "source": output, "out": output.replace(".wav", ".mp3"), "bitrate": 192})
     mp3 = wait_for("m")
